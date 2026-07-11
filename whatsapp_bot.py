@@ -121,9 +121,13 @@ def send_whatsapp_message(to: str, body: str):
         "text": {"body": body},
     }
     headers = {"Authorization": f"Bearer {WHATSAPP_TOKEN}"}
-    resp = requests.post(SEND_URL, json=payload, headers=headers, timeout=20)
-    if resp.status_code >= 300:
-        print(f"[send error] {resp.status_code}: {resp.text}")
+    try:
+        resp = requests.post(SEND_URL, json=payload, headers=headers, timeout=20)
+        print(f"[send] to={to} status={resp.status_code} body={resp.text[:200]}")
+        if resp.status_code >= 300:
+            print(f"[send error] {resp.status_code}: {resp.text}")
+    except Exception as e:
+        print(f"[send exception] {e}")
 
 def chunk_message(text: str, limit: int = 3900) -> list[str]:
     """WhatsApp's hard limit is 4096 chars; split long sections on blank
@@ -366,6 +370,7 @@ def receive_webhook():
             ).start()
             return jsonify({"status": "ok"}), 200
         text = msg["text"]["body"]
+        print(f"[incoming] from={wa_id} text={text}")
         threading.Thread(target=handle_incoming_text, args=(wa_id, text)).start()
     except (KeyError, IndexError):
         pass  # malformed/unexpected payload shape - nothing to do
