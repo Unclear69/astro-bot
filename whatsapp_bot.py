@@ -41,7 +41,7 @@ if not WHATSAPP_PHONE_ID:
 if not VERIFY_TOKEN:
     raise SystemExit("FATAL: WHATSAPP_VERIFY_TOKEN not set")
 
-GRAPH_API_VERSION = "v21.0"
+GRAPH_API_VERSION = "v25.0"
 SEND_URL = f"https://graph.facebook.com/{GRAPH_API_VERSION}/{WHATSAPP_PHONE_ID}/messages"
 
 ASTROLOGER_PATH = Path(__file__).parent / "astrologer.py"
