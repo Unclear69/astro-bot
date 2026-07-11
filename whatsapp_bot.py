@@ -1,32 +1,20 @@
 """
 WHATSAPP BOT WRAPPER FOR astrologer.py (Meta WhatsApp Cloud API)
 ==================================================================
-Same idea as the Telegram version: runs astrologer.py as a subprocess per
-request, feeding it birth data + a menu choice over stdin, and sends back
-the relevant section. The difference is WhatsApp works over an HTTPS
-webhook instead of long-polling, so this is a small Flask app instead of
-a standalone script.
+Runs astrologer.py as a subprocess per request, feeding it birth data
++ a menu choice over stdin, and sends back the relevant section.
 
-SETUP (see WHATSAPP_SETUP.md for the full walkthrough):
-    pip install -r requirements.txt
-
-    Environment variables required:
-        WHATSAPP_TOKEN       - access token from Meta for Developers
-        WHATSAPP_PHONE_ID    - the "Phone number ID" for your test number
-        WHATSAPP_VERIFY_TOKEN - any string you make up yourself, used to
-                                 prove Meta's webhook calls are legitimate
-
-RUN LOCALLY (for testing with ngrok):
-    python whatsapp_bot.py
-
-RUN IN PRODUCTION (e.g. on Render):
-    gunicorn whatsapp_bot:app
+ENV VARS REQUIRED:
+    WHATSAPP_TOKEN       - permanent access token from Meta
+    WHATSAPP_PHONE_ID    - phone number ID from Meta
+    WHATSAPP_VERIFY_TOKEN - any random string for webhook verification
 """
 
 import os
 import re
+import sys
 import json
-import threading
+import traceback
 import subprocess
 from pathlib import Path
 
@@ -37,17 +25,23 @@ from flask import Flask, request, jsonify
 # CONFIG
 # =======================================================================
 
-WHATSAPP_TOKEN = os.environ.get("WHATSAPP_TOKEN")
-WHATSAPP_PHONE_ID = os.environ.get("WHATSAPP_PHONE_ID")
-VERIFY_TOKEN = os.environ.get("WHATSAPP_VERIFY_TOKEN")
+WHATSAPP_TOKEN = os.environ.get("WHATSAPP_TOKEN", "")
+WHATSAPP_PHONE_ID = os.environ.get("WHATSAPP_PHONE_ID", "")
+VERIFY_TOKEN = os.environ.get("WHATSAPP_VERIFY_TOKEN", "")
 
-for name, val in [("WHATSAPP_TOKEN", WHATSAPP_TOKEN),
-                   ("WHATSAPP_PHONE_ID", WHATSAPP_PHONE_ID),
-                   ("WHATSAPP_VERIFY_TOKEN", VERIFY_TOKEN)]:
-    if not val:
-        raise SystemExit(f"Missing required environment variable: {name}")
+# Log startup
+print(f"[startup] TOKEN starts with: {WHATSAPP_TOKEN[:20]}...")
+print(f"[startup] PHONE_ID: {WHATSAPP_PHONE_ID}")
+print(f"[startup] VERIFY_TOKEN: {VERIFY_TOKEN}")
 
-GRAPH_API_VERSION = "v21.0"  # bump this if Meta deprecates it later
+if not WHATSAPP_TOKEN:
+    raise SystemExit("FATAL: WHATSAPP_TOKEN not set")
+if not WHATSAPP_PHONE_ID:
+    raise SystemExit("FATAL: WHATSAPP_PHONE_ID not set")
+if not VERIFY_TOKEN:
+    raise SystemExit("FATAL: WHATSAPP_VERIFY_TOKEN not set")
+
+GRAPH_API_VERSION = "v21.0"
 SEND_URL = f"https://graph.facebook.com/{GRAPH_API_VERSION}/{WHATSAPP_PHONE_ID}/messages"
 
 ASTROLOGER_PATH = Path(__file__).parent / "astrologer.py"
@@ -73,65 +67,83 @@ STEPS = ["year", "month", "day", "hour", "minute", "location"]
 app = Flask(__name__)
 
 # =======================================================================
-# PERSISTENT PER-USER DATA (birth charts + where each user is in /newchart)
+# FILE HELPERS
 # =======================================================================
 
-_lock = threading.Lock()
-
 def _load(path: Path) -> dict:
-    if path.exists():
-        return json.loads(path.read_text())
+    try:
+        if path.exists():
+            return json.loads(path.read_text())
+    except Exception as e:
+        print(f"[file error] loading {path}: {e}")
     return {}
 
 def _save(path: Path, data: dict):
-    path.write_text(json.dumps(data, indent=2))
+    try:
+        path.write_text(json.dumps(data, indent=2))
+    except Exception as e:
+        print(f"[file error] saving {path}: {e}")
 
 def get_chart(wa_id: str):
-    with _lock:
-        return _load(CHARTS_FILE).get(wa_id)
+    return _load(CHARTS_FILE).get(wa_id)
 
 def save_chart(wa_id: str, data: dict):
-    with _lock:
-        charts = _load(CHARTS_FILE)
-        charts[wa_id] = data
-        _save(CHARTS_FILE, charts)
+    charts = _load(CHARTS_FILE)
+    charts[wa_id] = data
+    _save(CHARTS_FILE, charts)
+    print(f"[chart] saved for {wa_id}")
 
 def get_state(wa_id: str):
-    with _lock:
-        return _load(STATE_FILE).get(wa_id)
+    return _load(STATE_FILE).get(wa_id)
 
 def set_state(wa_id: str, state: dict | None):
-    with _lock:
-        states = _load(STATE_FILE)
-        if state is None:
-            states.pop(wa_id, None)
-        else:
-            states[wa_id] = state
-        _save(STATE_FILE, states)
+    states = _load(STATE_FILE)
+    if state is None:
+        states.pop(wa_id, None)
+        print(f"[state] cleared for {wa_id}")
+    else:
+        states[wa_id] = state
+        print(f"[state] set step={state.get('step')} for {wa_id}")
+    _save(STATE_FILE, states)
 
 # =======================================================================
 # SENDING MESSAGES
 # =======================================================================
 
 def send_whatsapp_message(to: str, body: str):
+    """Send a text message via WhatsApp Cloud API. Returns True on success."""
+    if not body:
+        print(f"[send] SKIPPED empty body to {to}")
+        return False
+    
     payload = {
         "messaging_product": "whatsapp",
         "to": to,
         "type": "text",
-        "text": {"body": body},
+        "text": {"body": body[:4000]},  # safety truncation
     }
-    headers = {"Authorization": f"Bearer {WHATSAPP_TOKEN}"}
+    headers = {
+        "Authorization": f"Bearer {WHATSAPP_TOKEN}",
+        "Content-Type": "application/json",
+    }
+    
+    print(f"[send] attempting to={to} len={len(body)}")
+    
     try:
         resp = requests.post(SEND_URL, json=payload, headers=headers, timeout=20)
-        print(f"[send] to={to} status={resp.status_code} body={resp.text[:200]}")
-        if resp.status_code >= 300:
-            print(f"[send error] {resp.status_code}: {resp.text}")
+        print(f"[send] status={resp.status_code} resp={resp.text[:500]}")
+        if resp.status_code == 200:
+            return True
+        else:
+            print(f"[send] FAILED: {resp.status_code} - {resp.text}")
+            return False
     except Exception as e:
-        print(f"[send exception] {e}")
+        print(f"[send] EXCEPTION: {e}")
+        traceback.print_exc()
+        return False
 
 def chunk_message(text: str, limit: int = 3900) -> list[str]:
-    """WhatsApp's hard limit is 4096 chars; split long sections on blank
-    lines so we never cut a sentence in half."""
+    """Split long text on paragraph boundaries."""
     if len(text) <= limit:
         return [text]
     parts, current = [], ""
@@ -147,42 +159,26 @@ def chunk_message(text: str, limit: int = 3900) -> list[str]:
     return parts
 
 def send_sections(to: str, sections: list[str]):
-    for section in sections:
-        for chunk in chunk_message(section):
-            send_whatsapp_message(to, chunk)
+    """Send multiple sections, chunking if needed."""
+    for i, section in enumerate(sections):
+        chunks = chunk_message(section)
+        for j, chunk in enumerate(chunks):
+            label = f"section {i+1}/{len(sections)} chunk {j+1}/{len(chunks)}"
+            print(f"[send_sections] {label}")
+            success = send_whatsapp_message(to, chunk)
+            if not success:
+                print(f"[send_sections] FAILED at {label}")
 
 # =======================================================================
-# RUN astrologer.py AS A SUBPROCESS AND PARSE ITS OUTPUT INTO SECTIONS
+# ASTROLOGER SUBPROCESS
 # =======================================================================
 
 COORD_PATTERN = re.compile(
     r"(?:Using coordinates:|Latitude:)\s*(-?\d+\.?\d*)\D+?(-?\d+\.?\d*)"
 )
-SECTION_PATTERN = re.compile(r"=+\s*\n(.+?)\n=+\s*\n(.*?)(?=\n=+\s*\n|\Z)", re.DOTALL)
-
-def parse_sections(full_output: str) -> list[str]:
-    text = full_output.replace("\r\n", "\n")
-    choice_idx = text.find("Enter your choice")
-    if choice_idx == -1:
-        return [text.strip()[-3900:]] if text.strip() else ["(No output.)"]
-    newline_after = text.find("\n", choice_idx)
-    body_start = newline_after + 1 if newline_after != -1 else len(text)
-    end_idx = text.find("Press Enter to return", body_start)
-    if end_idx == -1:
-        end_idx = len(text)
-    relevant = text[body_start:end_idx]
-    sections = []
-    for m in SECTION_PATTERN.finditer(relevant):
-        title, body = m.group(1).strip(), m.group(2).strip()
-        if not title:
-            continue
-        sections.append(f"{title}\n\n{body}" if body else title)
-    if not sections:
-        stripped = relevant.strip()
-        return [stripped[:3900]] if stripped else ["(No output for that section.)"]
-    return sections
 
 def run_astrologer(birth: dict, menu_choice: str, wa_id: str = None) -> list[str]:
+    """Run astrologer.py with birth data, return output sections."""
     have_coords = "lat" in birth and "lon" in birth
     location_line = f"{birth['lat']},{birth['lon']}" if have_coords else birth["location"]
 
@@ -196,32 +192,69 @@ def run_astrologer(birth: dict, menu_choice: str, wa_id: str = None) -> list[str
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
 
+    print(f"[astrologer] running with choice={menu_choice}")
+
     try:
         proc = subprocess.run(
-            ["python", str(ASTROLOGER_PATH)],
+            [sys.executable, str(ASTROLOGER_PATH)],
             input=stdin_data, capture_output=True, text=True,
             timeout=60, env=env,
         )
     except subprocess.TimeoutExpired:
-        return ["That took too long to calculate (location lookup may be down). Try again in a moment."]
+        print("[astrologer] TIMEOUT")
+        return ["That took too long to calculate. Try again."]
 
     if proc.returncode != 0:
-        return [f"Something went wrong generating that. (debug: {proc.stderr[-500:]})"]
+        err = proc.stderr[-500:] if proc.stderr else "(no stderr)"
+        print(f"[astrologer] ERROR returncode={proc.returncode} stderr={err}")
+        return [f"Something went wrong. Debug: {err}"]
 
     output = proc.stdout
+    print(f"[astrologer] output length: {len(output)} chars")
 
+    # Parse sections from output
+    text = output.replace("\r\n", "\n")
+    
+    # Find the relevant part (after menu choice, before "Press Enter")
+    choice_idx = text.find("Enter your choice")
+    if choice_idx == -1:
+        # No menu prompt - return everything
+        stripped = text.strip()
+        return [stripped[:3900]] if stripped else ["(No output.)"]
+    
+    newline_after = text.find("\n", choice_idx)
+    body_start = newline_after + 1 if newline_after != -1 else len(text)
+    end_idx = text.find("Press Enter", body_start)
+    if end_idx == -1:
+        end_idx = len(text)
+    
+    relevant = text[body_start:end_idx].strip()
+    
+    # Split into sections by === headers
+    section_pattern = re.compile(r"=+\s*\n(.+?)\n=+\s*\n(.*?)(?=\n=+\s*\n|\Z)", re.DOTALL)
+    sections = []
+    for m in section_pattern.finditer(relevant):
+        title = m.group(1).strip()
+        body = m.group(2).strip()
+        sections.append(f"{title}\n\n{body}" if body else title)
+    
+    if not sections:
+        sections = [relevant[:3900]] if relevant else ["(No output for that section.)"]
+    
+    print(f"[astrologer] parsed {len(sections)} sections")
+    
+    # Save coordinates for future use
     if not have_coords and wa_id is not None:
         match = COORD_PATTERN.search(output)
         if match:
             birth["lat"] = float(match.group(1))
             birth["lon"] = float(match.group(2))
             save_chart(wa_id, birth)
-
-    return parse_sections(output)
+    
+    return sections
 
 # =======================================================================
-# CONVERSATION LOGIC (the /newchart step-by-step flow, WhatsApp has no
-# native multi-step form, so we track "what step is this user on" ourselves)
+# CONVERSATION FLOW
 # =======================================================================
 
 STEP_PROMPTS = {
@@ -230,57 +263,33 @@ STEP_PROMPTS = {
     "day": "Day? (1-31)",
     "hour": "What hour were you born? Local time, 24-hour clock (0-23)",
     "minute": "And the minute? (0-59)",
-    "location": "Last one — what city and country were you born in? (e.g. Stockholm, Sweden) — or send coordinates as latitude,longitude",
+    "location": "Last one — what city and country were you born in?\n(e.g. Stockholm, Sweden)\nOr send coordinates as latitude,longitude",
 }
 
 def validate_step(step: str, text: str):
-    """Returns (value, error_message). value is None if invalid."""
+    """Returns (value, error_message)."""
     text = text.strip()
-    if step == "year":
-        return (int(text), None) if text.isdigit() else (None, "Just the year, digits only — e.g. 1999")
-    if step == "month":
-        return (int(text), None) if text.isdigit() and 1 <= int(text) <= 12 else (None, "Month as a number 1-12, please.")
-    if step == "day":
-        return (int(text), None) if text.isdigit() and 1 <= int(text) <= 31 else (None, "Day as a number 1-31, please.")
-    if step == "hour":
-        return (int(text), None) if text.isdigit() and 0 <= int(text) <= 23 else (None, "Hour 0-23 (e.g. 14 for 2pm).")
-    if step == "minute":
-        return (int(text), None) if text.isdigit() and 0 <= int(text) <= 59 else (None, "Minute 0-59.")
-    if step == "location":
-        return (text, None) if text else (None, "Please send a city and country.")
+    try:
+        if step == "year":
+            val = int(text)
+            return (val, None) if 1900 <= val <= 2026 else (None, "Year between 1900-2026, please.")
+        if step == "month":
+            val = int(text)
+            return (val, None) if 1 <= val <= 12 else (None, "Month 1-12.")
+        if step == "day":
+            val = int(text)
+            return (val, None) if 1 <= val <= 31 else (None, "Day 1-31.")
+        if step == "hour":
+            val = int(text)
+            return (val, None) if 0 <= val <= 23 else (None, "Hour 0-23.")
+        if step == "minute":
+            val = int(text)
+            return (val, None) if 0 <= val <= 59 else (None, "Minute 0-59.")
+        if step == "location":
+            return (text, None) if text else (None, "Please send a city and country.")
+    except ValueError:
+        return (None, f"Please enter a number for {step}.")
     return (None, "Unexpected step.")
-
-def handle_newchart_step(wa_id: str, text: str):
-    state = get_state(wa_id)
-    step = state["step"]
-    value, error = validate_step(step, text)
-    if error:
-        send_whatsapp_message(wa_id, error)
-        return
-
-    state["data"][step] = value
-    next_idx = STEPS.index(step) + 1
-
-    if next_idx < len(STEPS):
-        next_step = STEPS[next_idx]
-        state["step"] = next_step
-        set_state(wa_id, state)
-        send_whatsapp_message(wa_id, STEP_PROMPTS[next_step])
-        return
-
-    # All steps done - save the chart and show today's weather
-    birth = state["data"]
-    set_state(wa_id, None)
-    save_chart(wa_id, birth)
-    send_whatsapp_message(wa_id, "🔮 Calculating your chart...")
-    sections = run_astrologer(birth, MENU["today"], wa_id=wa_id)
-    send_whatsapp_message(wa_id, "✅ Chart saved! Here's today's planetary weather as a first look:")
-    send_sections(wa_id, sections)
-    send_whatsapp_message(
-        wa_id,
-        "Try love, career, children, money, health, timing, yogas, "
-        "luckyplanets, strengths, or fullreading any time."
-    )
 
 HELP_TEXT = (
     "🔮 Vedic Birth Chart Bot\n\n"
@@ -298,40 +307,85 @@ HELP_TEXT = (
     "fullreading - your complete reading, everything\n"
 )
 
-def handle_incoming_text(wa_id: str, raw_text: str):
-    text = raw_text.strip().lower().lstrip("/")
-
-    # If mid-conversation (doing /newchart), treat this message as the answer
-    # to the current step, unless they're cancelling.
-    state = get_state(wa_id)
-    if state and text != "cancel":
-        handle_newchart_step(wa_id, raw_text)
-        return
-    if state and text == "cancel":
-        set_state(wa_id, None)
-        send_whatsapp_message(wa_id, "Okay, cancelled. Send newchart to start over.")
-        return
-
-    if text in ("start", "help"):
-        send_whatsapp_message(wa_id, HELP_TEXT)
-        return
-
-    if text == "newchart":
-        set_state(wa_id, {"step": STEPS[0], "data": {}})
-        send_whatsapp_message(wa_id, STEP_PROMPTS[STEPS[0]])
-        return
-
-    if text in MENU:
-        birth = get_chart(wa_id)
-        if not birth:
-            send_whatsapp_message(wa_id, "You haven't made a chart yet — send newchart to get started.")
+def handle_message(wa_id: str, raw_text: str):
+    """Process an incoming message. Runs in a separate thread."""
+    try:
+        text = raw_text.strip().lower().lstrip("/")
+        print(f"[handle] from={wa_id} text='{text}'")
+        
+        # Check if user is mid-newchart flow
+        state = get_state(wa_id)
+        
+        if state and text == "cancel":
+            set_state(wa_id, None)
+            send_whatsapp_message(wa_id, "Okay, cancelled. Send newchart to start over.")
             return
-        send_whatsapp_message(wa_id, "🔮 One moment...")
-        sections = run_astrologer(birth, MENU[text], wa_id=wa_id)
-        send_sections(wa_id, sections)
-        return
-
-    send_whatsapp_message(wa_id, "Not sure what you mean — send help to see what I can do.")
+        
+        if state:
+            print(f"[handle] continuing newchart flow, step={state['step']}")
+            step = state["step"]
+            value, error = validate_step(step, raw_text)
+            if error:
+                send_whatsapp_message(wa_id, error)
+                return
+            
+            state["data"][step] = value
+            next_idx = STEPS.index(step) + 1
+            
+            if next_idx < len(STEPS):
+                next_step = STEPS[next_idx]
+                state["step"] = next_step
+                set_state(wa_id, state)
+                send_whatsapp_message(wa_id, STEP_PROMPTS[next_step])
+                return
+            
+            # All steps done
+            birth = state["data"]
+            set_state(wa_id, None)
+            save_chart(wa_id, birth)
+            send_whatsapp_message(wa_id, "🔮 Calculating your chart...")
+            sections = run_astrologer(birth, MENU["today"], wa_id=wa_id)
+            send_whatsapp_message(wa_id, "✅ Chart saved! Here's today's planetary weather:")
+            send_sections(wa_id, sections)
+            send_whatsapp_message(
+                wa_id,
+                "Try love, career, children, money, health, timing, yogas, "
+                "luckyplanets, strengths, or fullreading any time."
+            )
+            return
+        
+        # Not in a flow - handle commands
+        if text in ("start", "help", "hi", "hello"):
+            print(f"[handle] sending help to {wa_id}")
+            success = send_whatsapp_message(wa_id, HELP_TEXT)
+            print(f"[handle] help send result: {success}")
+            return
+        
+        if text == "newchart":
+            set_state(wa_id, {"step": STEPS[0], "data": {}})
+            send_whatsapp_message(wa_id, STEP_PROMPTS[STEPS[0]])
+            return
+        
+        if text in MENU:
+            birth = get_chart(wa_id)
+            if not birth:
+                send_whatsapp_message(wa_id, "You haven't made a chart yet — send newchart to get started.")
+                return
+            send_whatsapp_message(wa_id, "🔮 One moment...")
+            sections = run_astrologer(birth, MENU[text], wa_id=wa_id)
+            send_sections(wa_id, sections)
+            return
+        
+        # Unknown command
+        send_whatsapp_message(wa_id, "Not sure what you mean — send help to see what I can do.")
+        
+    except Exception as e:
+        print(f"[handle] CRASH: {e}")
+        traceback.print_exc()
+        try:
+            send_whatsapp_message(wa_id, "Something went wrong. Try again or send help.")
+        except:
+            pass
 
 # =======================================================================
 # FLASK ROUTES
@@ -339,47 +393,64 @@ def handle_incoming_text(wa_id: str, raw_text: str):
 
 @app.route("/webhook", methods=["GET"])
 def verify_webhook():
-    """Meta calls this once, when you save the webhook URL in the dashboard,
-    to prove you actually control this server."""
     mode = request.args.get("hub.mode")
     token = request.args.get("hub.verify_token")
     challenge = request.args.get("hub.challenge")
+    print(f"[webhook verify] mode={mode} token={'match' if token == VERIFY_TOKEN else 'MISMATCH'}")
     if mode == "subscribe" and token == VERIFY_TOKEN:
         return challenge, 200
     return "Verification failed", 403
 
 @app.route("/webhook", methods=["POST"])
 def receive_webhook():
-    """Meta calls this every time a message comes in. We ack immediately
-    and do the actual work in a background thread, since replies are sent
-    via a separate outbound API call, not the webhook response itself."""
     data = request.get_json(silent=True) or {}
+    
     try:
         entry = data["entry"][0]
         change = entry["changes"][0]["value"]
         messages = change.get("messages")
+        
         if not messages:
-            # This is a status update (delivered/read), not a new message - ignore it.
+            # Status update (delivered/read) - ignore
             return jsonify({"status": "ignored"}), 200
+        
         msg = messages[0]
         wa_id = msg["from"]
+        
         if msg.get("type") != "text":
-            threading.Thread(
-                target=send_whatsapp_message,
-                args=(wa_id, "I can only read text messages right now — try typing help."),
-            ).start()
+            print(f"[webhook] non-text message from {wa_id}")
+            send_whatsapp_message(wa_id, "I can only read text messages — try typing help.")
             return jsonify({"status": "ok"}), 200
+        
         text = msg["text"]["body"]
-        print(f"[incoming] from={wa_id} text={text}")
-        threading.Thread(target=handle_incoming_text, args=(wa_id, text)).start()
-    except (KeyError, IndexError):
-        pass  # malformed/unexpected payload shape - nothing to do
+        print(f"[webhook] RECEIVED from={wa_id} text='{text}'")
+        
+        # Process in main thread for simplicity (Render has time)
+        handle_message(wa_id, text)
+        
+    except (KeyError, IndexError) as e:
+        print(f"[webhook] parse error: {e}")
+    except Exception as e:
+        print(f"[webhook] CRASH: {e}")
+        traceback.print_exc()
+    
     return jsonify({"status": "ok"}), 200
 
 @app.route("/", methods=["GET"])
 def health_check():
     return "WhatsApp astrology bot is running.", 200
 
+@app.route("/test-send", methods=["GET"])
+def test_send():
+    """Test endpoint: /test-send?to=PHONENUMBER&text=hello"""
+    to = request.args.get("to", "")
+    text = request.args.get("text", "test message")
+    if not to:
+        return "Missing 'to' parameter", 400
+    success = send_whatsapp_message(to, text)
+    return f"Send result: {success}", 200
+
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
+    print(f"[startup] Starting on port {port}")
     app.run(host="0.0.0.0", port=port)
